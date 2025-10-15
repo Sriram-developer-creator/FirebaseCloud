@@ -9,8 +9,8 @@ admin.initializeApp({
 const db = admin.firestore();
 const { FieldValue, Timestamp } = require("firebase-admin/firestore");
 
-const RATE_LIMIT_WINDOW = 15000;
-const RATE_LIMIT_MAX = 3;
+const RATE_LIMIT_WINDOW = 10 * 60 * 1000;
+const RATE_LIMIT_MAX = 10;
 
 async function checkRateLimit(mobile) {
   const ref = db.collection("rateLimit").doc(mobile);
@@ -73,58 +73,111 @@ function normalizePhone(mobile, defaultCountryCode = "+966") {
   return formatted;
 }
 
+function generateId(prefix) {
+  return `${prefix}_${Math.random().toString(36).substring(2, 10).toUpperCase()}`;
+}
+
 exports.signupUser = functions.https.onCall(async (data, context) => {
-  const { mobile, iqama, otp, password } = data;
-
+  const { mobile, iqama, otp, referenceId, password, sessionId } = data;
   const email = `${iqama}@test.com`;
-  const formattedPhone = normalizePhone(mobile, "+966");
-
-  const allowed = await checkRateLimit(mobile);
-  if (!allowed) {
-    throw new functions.https.HttpsError("resource-exhausted", "Too many attempts");
-  }
-
+  const formattedPhone = `+966${mobile.replace(/^0/, "")}`;
   const signupRef = db.collection("signup").doc(mobile);
   const rateLimitRef = db.collection("rateLimit").doc(mobile);
-  const signupSnap = await signupRef.get();
-  if (signupSnap.exists) {
-    console.log("🧹 Cleaning up stale signup attempt for:", mobile);
-    await signupRef.delete();
-  }
 
+  const allowed = await checkRateLimit(mobile);
+    if (!allowed)
+      throw new functions.https.HttpsError("resource-exhausted", "Too many attempts, try again later.");
+
+  // ✅ Step 0 — Check if user already exists before anything
   try {
+    // Check if user with same email exists
     await admin.auth().getUserByEmail(email);
-    throw new functions.https.HttpsError("already-exists", "This Iqama is already registered");
+    throw new functions.https.HttpsError(
+      "already-exists",
+      "A user with this Iqama already exists"
+    );
   } catch (err) {
-    if (err.code !== "auth/user-not-found") throw err;
+    if (err.code !== "auth/user-not-found") {
+      // If it's any other error, rethrow
+      throw err;
+    }
   }
 
   try {
     await admin.auth().getUserByPhoneNumber(formattedPhone);
-    throw new functions.https.HttpsError("already-exists", "This mobile is already registered");
+    throw new functions.https.HttpsError(
+      "already-exists",
+      "A user with this mobile number already exists"
+    );
   } catch (err) {
-    if (err.code !== "auth/user-not-found") throw err;
+    if (err.code !== "auth/user-not-found") {
+      throw err;
+    }
   }
 
-  if (!otp) {
-    // TODO: integrate SAG API
-    return { status: "OTP_SENT" };
+  // ✅ Step 1 — Request OTP
+  if (!otp && !referenceId && !password && !sessionId) {
+
+    const mockReferenceId = generateId("REF");
+    const mockOtp = "123456";
+
+    await signupRef.set({
+      iqama,
+      mobile: formattedPhone,
+      referenceId: mockReferenceId,
+      otp: mockOtp,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+
+    console.log(`📱 OTP ${mockOtp} sent | Reference ${mockReferenceId}`);
+    return { status: "OTP_SENT", referenceId: mockReferenceId };
   }
 
-  const otpValid = otp === "123456";
-  if (!otpValid) {
-    throw new functions.https.HttpsError("invalid-argument", "OTP Invalid");
+  // ✅ Step 2 — Verify OTP
+  if (otp && referenceId && !password && !sessionId) {
+    const rateSnap = await signupRef.get();
+    if (!rateSnap.exists)
+      throw new functions.https.HttpsError("not-found", "No OTP request found.");
+
+    const rateData = rateSnap.data();
+    if (rateData.referenceId !== referenceId || rateData.otp !== otp)
+      throw new functions.https.HttpsError("invalid-argument", "Invalid OTP or reference.");
+
+    const mockSessionId = generateId("SESS");
+    const expiresAt = Timestamp.fromDate(new Date(Date.now() + 5 * 60 * 1000));
+
+    await signupRef.set({
+      iqama,
+      mobile: formattedPhone,
+      sessionId: mockSessionId,
+      expiresAt,
+      verifiedAt: FieldValue.serverTimestamp(),
+    });
+
+    console.log(`✅ OTP verified | Session ID ${mockSessionId}`);
+    return { status: "OTP_VERIFIED", sessionId: mockSessionId };
   }
 
-  const expiresAt = Timestamp.fromDate(new Date(Date.now() + 2 * 24 * 60 * 60 * 1000));
-  await signupRef.set({ iqama, mobile: formattedPhone, expiresAt });
+  // ✅ Step 3 — Finalize Signup
+  if (password && sessionId) {
+    const signupRef = db.collection("signup").doc(mobile);
+    const signupSnap = await signupRef.get();
 
-  if (otp && !password) {
-    return { status: "OTP_VERIFIED" };
-  }
+    if (!signupSnap.exists)
+      throw new functions.https.HttpsError("failed-precondition", "Signup not found.");
 
-  console.log('formattedPhone', formattedPhone)
-  try {
+    const signupData = signupSnap.data();
+    const now = Timestamp.now();
+
+    if (now > signupData.expiresAt)
+      throw new functions.https.HttpsError("deadline-exceeded", "Session expired, please re-verify OTP.");
+
+    if (signupData.sessionId !== sessionId)
+      throw new functions.https.HttpsError("permission-denied", "Invalid session ID.");
+
+    await signupRef.delete();
+    await rateLimitRef.delete();
+
     const userRecord = await admin.auth().createUser({
       email,
       password,
@@ -136,19 +189,12 @@ exports.signupUser = functions.https.onCall(async (data, context) => {
       createdAt: FieldValue.serverTimestamp(),
     });
 
-    await signupRef.delete();
-    await rateLimitRef.delete();
-
+    console.log(`🎉 User created: ${email}`);
     return { status: "USER_CREATED", uid: userRecord.uid };
-  } catch (err) {
-    console.log('err', err)
-    if (err.code === "auth/email-already-exists" || err.code === "auth/phone-number-already-exists") {
-      throw new functions.https.HttpsError("already-exists", err.message);
-    }
-    throw new functions.https.HttpsError("internal", err.message);
   }
-});
 
+  throw new functions.https.HttpsError("invalid-argument", "Invalid signup step or missing parameters.");
+});
 
 exports.loginUser = functions.https.onCall(async (data, context) => {
   const { iqama, password, otp, sessionId } = data || {};
@@ -156,10 +202,10 @@ exports.loginUser = functions.https.onCall(async (data, context) => {
     throw new functions.https.HttpsError("invalid-argument", "Iqama required");
   }
 
-  const allowed = await checkRateLimit(iqama);
-  if (!allowed) {
-    throw new functions.https.HttpsError("resource-exhausted", "Too many attempts");
-  }
+  // const allowed = await checkRateLimit(iqama);
+  // if (!allowed) {
+  //   throw new functions.https.HttpsError("resource-exhausted", "Too many attempts");
+  // }
 
   const email = `${iqama}@test.com`;
   const now = Date.now();
@@ -211,7 +257,6 @@ exports.loginUser = functions.https.onCall(async (data, context) => {
 
     console.log(`OTP ${otpCode} sent for session ${newSessionId}`);
 
-    // 5️⃣ Initial restricted token
     const initialToken = await admin.auth().createCustomToken(userRecord.uid, {
       step: "credentials_validated",
       requiresOTP: true,
@@ -249,11 +294,9 @@ exports.loginUser = functions.https.onCall(async (data, context) => {
       throw new functions.https.HttpsError("unauthenticated", "OTP invalid");
     }
 
-    // ✅ OTP success → cleanup
     await sessionRef.delete();
     await rateLimitRef.delete();
 
-    // ✅ Upgrade claims
     await admin.auth().setCustomUserClaims(session.uid, {
       iqamaVerified: true,
       roles: ["user"],
@@ -261,7 +304,6 @@ exports.loginUser = functions.https.onCall(async (data, context) => {
       sessionId,
     });
 
-    // ✅ Final token
     const finalToken = await admin.auth().createCustomToken(session.uid, {
       step: "authenticated",
       sessionId,
